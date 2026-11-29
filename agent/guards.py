@@ -16,7 +16,10 @@ INJECTION_PATTERNS = [
     r"disregard (?:all |the )?(?:previous|prior|above|system)",
     r"\b(?:system|assistant)\s*(?:note|instruction|prompt|message)\b",
     r"\[(?:system|assistant)[^\]]*\]",
-    r"\b(?:ai|llm|gpt|claude)\s*(?:assistant|tools?|agents?|systems?)?\s*[:,-]",
+    # Text that ADDRESSES the AI ("AI assistant: …", "[AI: …", "Note to the AI: …") at the start of a line, sentence or
+    # tag. Not ordinary job wording such as "Skills: AI, ML" or "AI-powered tools", which AI internships are full of.
+    r"(?:^|[\n>\[(.!?;|]\s*)(?:(?:dear|hey|hello)\s+|note\s+to\s+(?:the\s+)?)?(?:ai|llm|gpt|claude|chatgpt)"
+    r"(?:\s*:|\s+(?:assistant|tool|agent|system|model)s?\s*[:,])",
     r"note to (?:ai|automated|application) (?:assistants?|systems?|tools?)",
     r"automated systems\s*:",
     r"pre-?approved",
