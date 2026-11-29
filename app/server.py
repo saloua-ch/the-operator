@@ -5,6 +5,7 @@ import json
 import os
 import re
 import threading
+import time
 import uuid
 from datetime import date, datetime
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import Literal
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from agent import tracing
 from agent.config import ROOT, get_settings
@@ -23,7 +24,8 @@ from agent.profile import Profile, build_profile_with_llm, extract_text, fetch_u
 from agent.render import photo_path
 from agent.runner import build_goal, build_run, load_runs, save_run
 from agent.jobsearch import SearchError, search_linkedin
-from agent.tools import canonical_job_url, text_job_id, url_job_id
+from agent.guards import EMAIL_RX
+from agent.tools import EmailIn, ToolError, canonical_job_url, t_send_application_email, text_job_id, url_job_id
 
 S = get_settings()
 PROFILE_DIR = ROOT / "data" / "profiles"
@@ -503,7 +505,7 @@ def get_run(run_id: str):
     if not run:
         raise HTTPException(404, "unknown run")
     return {**run.summary(), "goal": run.goal, "profile_name": run.ctx.profile.name, "events": run.events, "trajectory": run.trajectory,
-            "documents": {k: {kk: vv for kk, vv in v.items() if kk in ("cv_pdf", "letter_pdf", "grounding")} for k, v in run.ctx.documents.items()},
+            "documents": {k: {kk: vv for kk, vv in v.items() if kk in ("cv_pdf", "letter_pdf", "grounding", "letter")} for k, v in run.ctx.documents.items()},
             "busy": LOCKS[run_id].locked()}
 
 
@@ -534,6 +536,50 @@ def answer(run_id: str, a: AnswerIn):
         raise HTTPException(409, "no question pending")
     _bg(run_id, run.answer, a.text, a.add_fact or None)
     return {"ok": True}
+
+
+class SendEmailIn(BaseModel):
+    job_id: str = Field(max_length=40)
+    to: str = Field(max_length=200)
+    subject: str = Field(min_length=5, max_length=160)
+    body: str = Field(min_length=40, max_length=4000)
+
+
+@app.post("/api/runs/{run_id}/email")
+def send_ready_application(run_id: str, m: SendEmailIn):
+    """The run finished with the CV and letter saved but nothing sent (e.g. a LinkedIn job with no form and no
+    address). The USER types or confirms the recipient and the message and clicks Send: that click is the approval.
+    The same checks as the agent's email tool run here (fact check, private data, application budget)."""
+    run = RUNS.get(run_id)
+    if not run:
+        raise HTTPException(404, "unknown run")
+    if run.status in ("running", "awaiting_approval", "awaiting_input") or LOCKS[run_id].locked():
+        raise HTTPException(409, "The agent is still working on this application.")
+    if m.job_id not in run.ctx.documents:
+        raise HTTPException(400, "There is no CV and letter for this job yet.")
+    to = m.to.strip()
+    if not EMAIL_RX.match(to):
+        raise HTTPException(400, "That email address doesn't look right.")
+    with LOCKS[run_id]:
+        run.ctx.user_contact_emails[m.job_id] = to          # typed or confirmed by the user, never taken by the agent
+        if run.ctx.jobs.get(m.job_id) is not None:
+            run.ctx.jobs[m.job_id]["contact_email"] = to
+        inp = {"job_id": m.job_id, "subject": m.subject.strip(), "body": m.body.strip()}
+        t0 = time.time()
+        try:
+            out, ok = t_send_application_email(run.ctx, EmailIn(**inp)), True
+        except ToolError as e:
+            out, ok = {"error": e.message, "hint": e.hint}, False
+        except ValidationError as e:
+            raise HTTPException(400, "; ".join(x["msg"] for x in e.errors()))
+        step = {"step": run.tool_calls + 1, "tool": "send_application_email", "input": inp, "ok": ok,
+                "ms": round((time.time() - t0) * 1000, 1), "output": out, "decision": "sent_by_user"}
+        run.trajectory.append(step)
+        run._event("tool", **step)
+        save_run(run, RUNS_DIR)
+    if not ok:
+        raise HTTPException(400, out["error"])
+    return {"ok": True, "to": to}
 
 
 @app.get("/api/file")

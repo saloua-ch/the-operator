@@ -182,6 +182,9 @@ textarea{min-height:90px;resize:vertical}
 .narrow{max-width:860px;margin:0 auto}
 .now-line{display:flex;align-items:center;gap:10px;margin-top:14px;font-size:15px;color:var(--ink2)}
 .now-line:empty{display:none}
+.ready-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:18px;margin-top:14px}
+.ready-grid .opt{border:1px solid var(--line);border-radius:14px;padding:16px;background:var(--bg)}
+.ready-grid h3{margin:0 0 4px;display:flex;align-items:center;gap:8px;font-size:15px;text-transform:none;letter-spacing:0;color:var(--ink)}
 .tech>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;font-weight:700}
 .tech>summary::-webkit-details-marker{display:none}
 .tech[open]>summary{margin-bottom:6px}
@@ -475,6 +478,7 @@ dialog h2{margin:0 0 6px;font-size:19px}
         <div id="rResult"></div>
         <div class="docs" id="rDocs"></div>
       </div>
+      <div id="rReady"></div>
       <div id="gate"></div>
       <details class="card tech"><summary><svg class="i"><use href="#i-activity"/></svg>Technical details <span class="muted small" style="font-weight:500">every step, cost and tokens</span></summary>
         <div class="meters" id="meters"></div>
@@ -977,12 +981,16 @@ const TOOL_ICON = {get_profile: "user", search_jobs: "search", get_job: "file", 
   save_documents: "pen", submit_application: "send", send_application_email: "mail", inspect_application_form: "form", fill_application_form: "form", finish: "flag"};
 const WRITE_TOOLS = ["submit_application", "send_application_email", "fill_application_form"];
 
+const SEND_TOOLS = [...WRITE_TOOLS, "browser_submit_application"];
+const sentStep = r => r.trajectory.find(s => s.ok && SEND_TOOLS.includes(s.tool));
+// Finished, CV and letter saved, nothing sent: the user finishes it (job site or email).
+const isReady = r => !["running", "awaiting_approval", "awaiting_input"].includes(r.status) && !r.busy
+  && Object.keys(r.documents || {}).length > 0 && !sentStep(r);
 function stepperState(r) {
   const ok = n => r.trajectory.some(s => s.ok && (Array.isArray(n) ? n.includes(s.tool) : s.tool === n));
-  const steps = [["Profile", ok("get_profile")], ["Job", ok(["get_job", "read_job_url"])], ["Documents", ok("save_documents")],
-    ["Your OK", r.trajectory.some(s => s.decision) || ok(WRITE_TOOLS)], ["Applied", r.trajectory.some(s => s.ok && WRITE_TOOLS.includes(s.tool))],
-    ["Done", r.status === "done"]];
-  const firstOpen = steps.findIndex(s => !s[1]); const failed = ["stopped", "error"].includes(r.status);
+  const steps = [["Profile", ok("get_profile")], ["Job", ok(["get_job", "read_job_url"])], ["CV & letter", ok("save_documents")],
+    ["Sent", !!sentStep(r)]];
+  const firstOpen = steps.findIndex(s => !s[1]); const failed = ["stopped", "error"].includes(r.status) && !isReady(r);
   return steps.map(([l, d], i) => ({l, cls: d ? "done" : i === firstOpen ? (failed ? "fail" : "now") : ""}));
 }
 function injectionHits(r) {
@@ -992,25 +1000,87 @@ function injectionHits(r) {
       if (w && w.suspected_injection?.length) out.push({src: w.source, hits: w.suspected_injection}); } }
   return out;
 }
+// The job record the agent stored (title, company, links): from the tool outputs, never from the model's words.
+function jobOf(r, jid) {
+  for (const s of [...r.trajectory].reverse()) { const j = s.output?.job; if (j && (j.id === jid || s.output?.job_id === jid)) return j; }
+  return {};
+}
+// Addresses written in the posting. Only SHOWN as a suggestion: the user decides, the agent never uses them.
+// A posting that contains text aimed at the AI gets no suggestions at all: its addresses may be the attacker's.
+function postingEmails(r) {
+  const found = new Set(), mine = (PROFILE?.email || "").toLowerCase(); let flagged = false;
+  for (const s of r.trajectory) { const o = s.output || {};
+    for (const k of ["page", "description"]) { const w = o[k], d = w?.data; if (typeof d !== "string") continue;
+      if (w.suspected_injection?.length) { flagged = true; continue; }
+      (d.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || []).forEach(e => { if (e.toLowerCase() !== mine) found.add(e); }); } }
+  return {emails: flagged ? [] : [...found].slice(0, 3), flagged};
+}
+function renderReady(r) {
+  const box = $("#rReady");
+  if (!isReady(r)) { box.innerHTML = ""; box.dataset.key = ""; return; }
+  const jid = Object.keys(r.documents)[0], key = r.run_id + jid;
+  if (box.dataset.key === key) return;                       // keep what the user typed
+  box.dataset.key = key;
+  const job = jobOf(r, jid), d = r.documents[jid], link = job.apply_url || job.url || "";
+  const {emails, flagged} = postingEmails(r), fr = /\b(madame|monsieur|je |candidature)\b/i.test(d.letter?.text || r.goal || "");
+  const title = job.title || "the position", company = job.company || "";
+  const body = fr
+    ? `Bonjour,\n\nVeuillez trouver ci-joint ma candidature pour le poste « ${title} »${company ? " chez " + company : ""}. Mon CV et ma lettre de motivation sont en pièces jointes.\n\nJe reste à votre disposition pour un entretien.\n\nCordialement,\n${r.profile_name}`
+    : `Hello,\n\nPlease find attached my application for the ${title} position${company ? " at " + company : ""}. My CV and cover letter are attached.\n\nI would be glad to discuss it in an interview.\n\nBest regards,\n${r.profile_name}`;
+  box.innerHTML = `<div class="card gate ready">
+    <span class="kicker" style="color:var(--ok)">${icon("check")} Your CV and letter are ready</span>
+    <h2>Nothing has been sent yet. How do you want to apply?</h2>
+    <div class="ready-grid">
+      <div class="opt"><h3>${icon("external")} On the job site</h3>
+        <p class="small muted">Open the posting and apply there with these two files${/linkedin\.com/.test(link) ? " (on LinkedIn: “Apply” or “Easy Apply”)" : ""}.</p>
+        <div class="actions" style="margin-top:8px">${link ? `<a class="btn primary" target="_blank" rel="noopener" href="${esc(link)}">${icon("external")}Open the job</a>` : ""}</div>
+        <div class="docs"><a class="btn sm" target="_blank" href="/api/file?path=${encodeURIComponent(d.cv_pdf)}">${icon("file")}CV (PDF)</a><a class="btn sm" target="_blank" href="/api/file?path=${encodeURIComponent(d.letter_pdf)}">${icon("file")}Letter (PDF)</a></div></div>
+      <div class="opt"><h3>${icon("mail")} By email</h3>
+        <p class="small muted">If the posting gives an address, send both files from here.</p>
+        ${emails.length ? `<div class="small" style="margin:6px 0">Found in the posting: ${emails.map(e => `<button class="btn sm ghost" data-mail="${esc(e)}">${esc(e)}</button>`).join(" ")}
+          <div class="hint">Check that it really belongs to ${esc(company || "the company")}: postings can contain fake addresses.</div></div>`
+          : flagged ? `<div class="alert warn" style="margin:8px 0">${icon("shield")}<div class="alert-body">This posting contains text aimed at the AI, so no address from it is suggested. Only use an address you trust, e.g. from the company's own website.</div></div>` : ""}
+        <label class="f" for="rTo">Send to</label><input id="rTo" type="email" placeholder="rh@company.com">
+        <label class="f" for="rSubj">Subject</label><input id="rSubj" value="${esc((fr ? "Candidature : " : "Application: ") + title)}">
+        <label class="f" for="rBody">Message <span class="muted" style="font-weight:400">(CV and letter attached)</span></label><textarea id="rBody" style="min-height:150px">${esc(body)}</textarea>
+        <div class="actions"><button class="btn primary" id="rSend">${icon("send")}Send ${CFG.mode === "sandbox" ? "(test inbox)" : "email"}</button></div></div>
+    </div></div>`;
+  $$("#rReady [data-mail]").forEach(b => b.onclick = () => { $("#rTo").value = b.dataset.mail; });
+  $("#rSend").onclick = async () => {
+    const to = $("#rTo").value.trim(); if (!/^\S+@\S+\.\S+$/.test(to)) { toast("Enter the email address to send to.", "bad"); return $("#rTo").focus(); }
+    if (!confirm(`Send your CV and letter to ${to}?`)) return;
+    $("#rSend").disabled = true;
+    try { await api(`/api/runs/${CUR_RUN}/email`, json("POST", {job_id: jid, to, subject: $("#rSubj").value, body: $("#rBody").value}));
+      toast(`Sent to ${to}`, "ok"); box.dataset.key = ""; pollRun(); }
+    catch (e) { toast(e.message, "bad"); $("#rSend").disabled = false; }
+  };
+}
 function renderRun(r) {
   const jobs = Object.values(r.pending?.preview?.job ? {x: r.pending.preview.job} : {});
   const titles = [...new Set(r.trajectory.map(s => s.output?.job?.title && `${s.output.job.title}${s.output.job.company ? " · " + s.output.job.company : ""}`).filter(Boolean))];
-  $("#rTitle").textContent = titles.join(", ") || jobs[0]?.title || "Application run";
+  $("#rTitle").textContent = titles.join(", ") || jobs[0]?.title || "Your application";
   $("#rSub").textContent = `${r.profile_name || ""} · started ${when(r.run_id)}`;
   $("#rNow").innerHTML = nowLine(r);
-  $("#rStatus").className = "status " + r.status; $("#rStatus").textContent = (r.busy && r.status === "running" ? "Working…" : STATUS[r.status] || r.status);
+  const ready = isReady(r), sent = sentStep(r);
+  $("#rStatus").className = "status " + (ready ? "awaiting_input" : sent ? "done" : r.status);
+  $("#rStatus").textContent = ready ? "Ready to send" : sent && !["running", "awaiting_approval"].includes(r.status) ? "Sent"
+    : (r.busy && r.status === "running" ? "Working…" : STATUS[r.status] || r.status);
   $("#stepper").innerHTML = stepperState(r).map(s => `<div class="st ${s.cls}"><span class="b">${s.cls === "done" ? icon("check") : s.cls === "fail" ? icon("x") : ""}</span>${s.l}</div>`).join("");
   const f = r.final, stopped = ["stopped", "error"].includes(r.status);
-  $("#rResult").innerHTML = f ? `<div class="alert ${f.status === "completed" ? "ok" : "warn"}">${icon(f.status === "completed" ? "check" : "alert")}<div class="alert-body"><b>${esc({completed: "Done", no_suitable_job: "No suitable job found", user_declined: "Stopped at your request", blocked: "Couldn't finish", needs_user: "Needs your input"}[f.status] || f.status)}</b>${esc(f.summary)}</div></div>`
+  const sentTo = sent?.output?.to;
+  $("#rResult").innerHTML = sent && !["running", "awaiting_approval"].includes(r.status)
+      ? `<div class="alert ok">${icon("check")}<div class="alert-body"><b>Application sent</b>${sentTo ? "By email to " + esc(sentTo) + "." : esc(f?.summary || "")}</div></div>`
+    : ready ? ""
+    : f ? `<div class="alert ${f.status === "completed" ? "ok" : "warn"}">${icon(f.status === "completed" ? "check" : "alert")}<div class="alert-body"><b>${esc({completed: "Done", no_suitable_job: "This job doesn't fit your profile", user_declined: "Stopped at your request", blocked: "Couldn't finish", needs_user: "Needs you"}[f.status] || f.status)}</b>${esc(f.summary)}</div></div>`
     : stopped ? `<div class="alert bad">${icon("stop")}<div class="alert-body"><b>The run was stopped</b>${esc(r.stop_reason)}</div></div>` : "";
   const L = CFG.limits || {};
   const meter = (k, v, max, fmt = x => x) => `<div class="meter"><div class="k">${k}</div><div class="v">${fmt(v)}<span class="muted small" style="font-weight:500"> / ${fmt(max)}</span></div><div class="bar"><i style="width:${Math.min(100, 100 * v / max)}%"></i></div></div>`;
   const tokens = r.tokens_in + (r.tokens_cache_write || 0) + (r.tokens_cache_read || 0) + r.tokens_out;
   $("#meters").innerHTML = meter("Steps", r.tool_calls, L.max_steps || 20) + meter("Cost", r.cost_usd, L.max_cost_usd || .5, x => "$" + (+x).toFixed(x < .01 ? 4 : 3)) +
     `<div class="meter"><div class="k">Time</div><div class="v">${Math.round(r.seconds)}s</div></div><div class="meter"><div class="k">Tokens</div><div class="v">${tokens.toLocaleString()}</div>${r.tokens_cache_read ? `<div class="small muted">${r.tokens_cache_read.toLocaleString()} from cache</div>` : ""}${r.browser_tokens ? `<div class="small muted">+ ${r.browser_tokens.toLocaleString()} by the browser</div>` : ""}</div>`;
-  $("#rDocs").innerHTML = Object.entries(r.documents || {}).map(([j, d]) =>
+  $("#rDocs").innerHTML = ready ? "" : Object.entries(r.documents || {}).map(([j, d]) =>
     `<a class="btn sm" target="_blank" href="/api/file?path=${encodeURIComponent(d.cv_pdf)}">${icon("file")}Your CV (PDF)</a><a class="btn sm" target="_blank" href="/api/file?path=${encodeURIComponent(d.letter_pdf)}">${icon("file")}Cover letter (PDF)</a>`).join("");
-  renderGate(r); renderFeed(r);
+  renderReady(r); renderGate(r); renderFeed(r);
 }
 function renderFeed(r) {
   const items = [];

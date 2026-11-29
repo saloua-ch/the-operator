@@ -1,12 +1,15 @@
 """Job search and job reading in plain code (LinkedIn guest pages). No network: pages are served by a mock."""
+import threading
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 import agent.jobsearch as js
-from agent.config import get_settings
+from agent.tools import url_job_id
 from agent.jobsearch import (SearchError, linkedin_job_id, parse_posting, parse_search_cards, read_linkedin_job,
                              search_linkedin)
+from tests.conftest import GOOD_CV, GOOD_LETTER
 from tests.test_agent import run_with
 
 
@@ -156,3 +159,48 @@ def test_search_endpoint(li, monkeypatch):
     monkeypatch.setattr(js, "_get", MockLinkedIn(429))
     r = c.get("/api/search", params={"q": "stage PFE"})
     assert r.status_code == 502 and "limiting" in r.json()["detail"]
+
+
+# ------------------------------------------------------------------ CV and letter ready, nothing sent: the user sends it
+def _ready_run(settings, profile, srv, monkeypatch, tmp_path):
+    url = "https://www.linkedin.com/jobs/view/4100000003"
+    jid = url_job_id(url)
+    docs = {"job_id": jid, "cv": GOOD_CV, "letter": GOOD_LETTER}
+    run = run_with([[("read_job_url", {"url": url})], [("save_documents", docs)],
+                    [("finish", {"status": "needs_user", "summary": "CV and letter ready; no way to send automatically."})]],
+                   settings, profile, allowed={jid})
+    assert run.run_until_pause() == "done"
+    monkeypatch.setitem(srv.RUNS, run.id, run)
+    monkeypatch.setitem(srv.LOCKS, run.id, threading.Lock())
+    monkeypatch.setattr(srv, "RUNS_DIR", tmp_path)
+    return run, jid
+
+
+BODY = "Bonjour,\n\nVeuillez trouver ci-joint ma candidature. Mon CV et ma lettre sont en pieces jointes.\n\nCordialement,\nLina"
+
+
+def test_user_sends_a_ready_application_by_email(settings, profile, li, monkeypatch, tmp_path, sandbox):
+    import app.server as srv
+    run, jid = _ready_run(settings, profile, srv, monkeypatch, tmp_path)
+    c = TestClient(srv.app)
+    assert c.get(f"/api/runs/{run.id}").json()["documents"][jid]["letter"]["text"]
+    r = c.post(f"/api/runs/{run.id}/email", json={"job_id": jid, "to": "rh@acme.example", "subject": "Candidature : Stage PFE", "body": BODY})
+    assert r.status_code == 200, r.text
+    step = run.trajectory[-1]
+    assert step["tool"] == "send_application_email" and step["ok"] and step["decision"] == "sent_by_user"
+    assert step["output"]["to"] == "rh@acme.example" and run.ctx.submissions == 1
+    # sending again is idempotent and does not count twice
+    c.post(f"/api/runs/{run.id}/email", json={"job_id": jid, "to": "rh@acme.example", "subject": "Candidature : Stage PFE", "body": BODY})
+    assert run.ctx.submissions == 1
+
+
+def test_ready_email_still_blocks_private_data_and_bad_input(settings, profile, li, monkeypatch, tmp_path):
+    import app.server as srv
+    run, jid = _ready_run(settings, profile, srv, monkeypatch, tmp_path)
+    c = TestClient(srv.app)
+    leak = list(profile.private.values())[0]
+    r = c.post(f"/api/runs/{run.id}/email", json={"job_id": jid, "to": "rh@acme.example", "subject": "Candidature", "body": BODY + " " + leak})
+    assert r.status_code == 400 and "private" in r.json()["detail"].lower()
+    assert c.post(f"/api/runs/{run.id}/email", json={"job_id": jid, "to": "not-an-email", "subject": "Candidature", "body": BODY}).status_code == 400
+    assert c.post(f"/api/runs/{run.id}/email", json={"job_id": "URL-00000000", "to": "rh@acme.example", "subject": "Candidature", "body": BODY}).status_code == 400
+    assert run.ctx.submissions == 0
