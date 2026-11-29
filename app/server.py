@@ -16,7 +16,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 
-from agent import tracing
+from agent import formfill, tracing
 from agent.config import ROOT, get_settings
 from agent.llm import LLMError, make_llm
 from agent.loop import AgentRun
@@ -24,7 +24,7 @@ from agent.profile import Profile, build_profile_with_llm, extract_text, fetch_u
 from agent.render import photo_path
 from agent.runner import build_goal, build_run, load_runs, save_run
 from agent.jobsearch import SearchError, search_linkedin
-from agent.guards import EMAIL_RX
+from agent.guards import EMAIL_RX, leaks_private
 from agent.tools import EmailIn, ToolError, canonical_job_url, t_send_application_email, text_job_id, url_job_id
 
 S = get_settings()
@@ -580,6 +580,58 @@ def send_ready_application(run_id: str, m: SendEmailIn):
     if not ok:
         raise HTTPException(400, out["error"])
     return {"ok": True, "to": to}
+
+
+class FillFormRequest(BaseModel):
+    job_id: str = Field(max_length=40)
+    form_url: str = Field(max_length=1000)
+
+
+@app.post("/api/runs/{run_id}/fill")
+def fill_ready_application(run_id: str, m: FillFormRequest):
+    """The user gives the link to the application form and asks us to fill it. Code, not the model, matches the
+    form's fields to the profile; the CV and letter are attached. The browser window stays open and the USER
+    clicks Submit: nothing here can submit. Sensitive fields (ID, passport, ...) are left empty."""
+    run = RUNS.get(run_id)
+    if not run:
+        raise HTTPException(404, "unknown run")
+    if run.status in ("running", "awaiting_approval", "awaiting_input") or LOCKS[run_id].locked():
+        raise HTTPException(409, "The agent is still working on this application.")
+    docs = run.ctx.documents.get(m.job_id)
+    if not docs:
+        raise HTTPException(400, "There is no CV and letter for this job yet.")
+    url = m.form_url.strip()
+    if not re.match(r"^https?://\S+$", url):
+        raise HTTPException(400, "The form link must start with http:// or https://")
+    p = run.ctx.profile
+    first, _, last = p.name.partition(" ")
+    letter = (docs.get("letter") or {}).get("text", "")
+    if leaks_private(letter, p.private):
+        raise HTTPException(400, "The letter contains private data.")
+    packet = {"first_name": first, "last_name": last or first, "full_name": p.name, "email": p.email, "phone": p.phone,
+              "location": p.location, "linkedin": p.links.get("linkedin", ""), "github": p.links.get("github", ""),
+              "website": p.links.get("website") or p.links.get("portfolio", ""), "letter_text": letter,
+              "cv_pdf": docs["cv_pdf"], "letter_pdf": docs["letter_pdf"]}
+    headless = S.browser_headless
+    with LOCKS[run_id]:
+        t0 = time.time()
+        res = formfill.autofill_form(url, packet, headless=headless, keep_open=not headless)
+        ok = bool(res.get("ok"))
+        out = ({"filled": True, "submitted_by_agent": False, "form_url": res.get("url", url), "fields": res["filled"],
+                "left_for_user": res["left_for_user"],
+                "note": "The form is filled in a browser window but NOT submitted. The user checks it and clicks Submit."}
+               if ok else {"error": "Could not open or fill the form: " + str(res.get("error", ""))[-300:]})
+        if ok:
+            if m.job_id in run.ctx.jobs:
+                run.ctx.jobs[m.job_id]["apply_url"] = url            # given by the user: trusted
+        step = {"step": run.tool_calls + 1, "tool": "fill_application_form", "input": {"job_id": m.job_id, "form_url": url},
+                "ok": ok, "ms": round((time.time() - t0) * 1000, 1), "output": out, "decision": "filled_by_user_request"}
+        run.trajectory.append(step)
+        run._event("tool", **step)
+        save_run(run, RUNS_DIR)
+    if not ok:
+        raise HTTPException(400, out["error"])
+    return out
 
 
 @app.get("/api/file")

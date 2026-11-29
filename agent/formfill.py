@@ -52,6 +52,15 @@ def _worker(args: dict) -> None:
         page = browser.new_page()
         page.goto(args["url"], timeout=20000)
         page.wait_for_load_state("domcontentloaded")
+        if args["op"] == "autofill":
+            print(json.dumps(_autofill(page, args["packet"]), ensure_ascii=False), flush=True)
+            if args.get("keep_open"):      # the user checks the page and clicks Submit; we never do
+                try:
+                    page.wait_for_event("close", timeout=0)
+                except Exception:
+                    pass
+            browser.close()
+            return
         if args["op"] == "inspect":
             fields = page.evaluate(INSPECT_JS)
             text = page.inner_text("body")[:8000]
@@ -93,6 +102,126 @@ def _worker(args: dict) -> None:
         browser.close()
 
 
+# ------------------------------------------------------------------ autofill: no model, the user asked for it
+# Every input gets a stable handle (data-op-i) so it can be filled in the same page, even on JavaScript sites
+# whose inputs have no id or name (Eightfold, Workday, …).
+AUTOFILL_JS = r"""
+() => {
+  const out = [];
+  document.querySelectorAll('input, textarea, select').forEach((el, i) => {
+    const type = (el.getAttribute('type') || el.tagName).toLowerCase();
+    if (['hidden','submit','button','reset','image','password','search'].includes(type)) return;
+    el.setAttribute('data-op-i', String(i));
+    let label = '';
+    if (el.id) { const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (l) label = l.innerText; }
+    if (!label && el.closest('label')) label = el.closest('label').innerText;
+    if (!label && el.getAttribute('aria-labelledby')) {
+      const l = document.getElementById(el.getAttribute('aria-labelledby').split(' ')[0]); if (l) label = l.innerText; }
+    const r = el.getBoundingClientRect(), shown = r.width > 0 && r.height > 0;
+    out.push({i: String(i), tag: el.tagName.toLowerCase(), type, label: (label || '').trim().slice(0, 120),
+              hint: [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.name, el.id,
+                     el.getAttribute('autocomplete'), el.getAttribute('accept')].filter(Boolean).join(' ').slice(0, 200),
+              value: type === 'file' ? '' : (el.value || ''), shown});
+  });
+  return out;
+}
+"""
+
+_RULES = [  # (what, regex on label + attributes). First match wins; order matters ("first name" before "name").
+    ("email", r"e-?mail|courriel"),
+    ("first_name", r"first.?name|given.?name|pr[ée]nom|vorname|\bfname\b"),
+    ("last_name", r"last.?name|family.?name|surname|\bnom de famille\b|nachname|\blname\b|^\s*nom\s*\*?\s*$"),
+    ("full_name", r"full.?name|nom complet|your name|\bname\b"),
+    ("phone", r"phone|t[ée]l[ée]phone|mobile|\btel\b|cell"),
+    ("linkedin", r"linkedin"),
+    ("github", r"github"),
+    ("website", r"website|portfolio|site web|personal.?(site|page)|\burl\b"),
+    ("location", r"\bcity\b|ville|location|localisation|address-level2|current.?location|\bwohnort\b"),
+    ("letter_text", r"cover.?letter|lettre|motivation|anschreiben|why.*(join|interested|apply)|message"),
+]
+
+
+def match_field(f: dict) -> str | None:
+    """Which piece of the applicant packet a form field asks for, or None. Sensitive fields are never matched."""
+    import re as _re
+    from agent.guards import is_sensitive_field
+    text = f"{f.get('label', '')} {f.get('hint', '')}".lower()
+    if is_sensitive_field(text):
+        return None
+    if f["type"] == "file":
+        return "letter_pdf" if _re.search(r"cover|lettre|motivation|anschreiben", text) else "cv_pdf"
+    if f["tag"] == "select" or f["type"] in ("checkbox", "radio", "date", "number"):
+        return None
+    for what, rx in _RULES:
+        if _re.search(rx, text):
+            if what == "letter_text" and f["tag"] != "textarea":
+                continue
+            if what == "full_name" and _re.search(r"company|school|universit|employer|entreprise|soci[ée]t[ée]|"
+                                                    r"manager|reference|r[ée]f[ée]rent|contact", text):
+                continue
+            return what
+    return None
+
+
+def _autofill(page, packet: dict) -> dict:
+    from agent.guards import is_sensitive_field
+    filled, left, used_files = [], [], set()
+
+    def settle(ms=15000):
+        try:
+            page.wait_for_load_state("networkidle", timeout=ms)
+        except Exception:
+            pass
+
+    def one_pass(files_only: bool):
+        for f in page.evaluate(AUTOFILL_JS):
+            what = match_field(f)
+            name = f["label"] or f["hint"].split("  ")[0][:60] or f["type"]
+            if f["type"] == "file":
+                if not files_only or what in used_files or not packet.get(what):
+                    continue
+                try:
+                    page.locator(f'[data-op-i="{f["i"]}"]').set_input_files(packet[what])
+                    used_files.add(what)
+                    filled.append({"field": name, "value": Path(packet[what]).name})
+                except Exception as e:
+                    left.append({"field": name, "why": f"upload failed: {str(e)[:80]}"})
+                continue
+            if files_only or not f["shown"]:
+                continue
+            if not what or not packet.get(what):
+                if (f["label"] or f["hint"]) and not f["value"]:
+                    why = ("private: fill it in yourself" if is_sensitive_field(f"{f['label']} {f['hint']}")
+                           else "not in your profile" if what is None else "empty in your profile")
+                    left.append({"field": name, "why": why})
+                continue
+            if f["value"].strip():
+                filled.append({"field": name, "value": f["value"], "note": "already filled by the site"})
+                continue
+            try:
+                page.locator(f'[data-op-i="{f["i"]}"]').fill(str(packet[what]))     # fill() never submits
+                filled.append({"field": name, "value": str(packet[what])[:80] + ("…" if len(str(packet[what])) > 80 else "")})
+            except Exception as e:
+                left.append({"field": name, "why": f"could not type here: {str(e)[:80]}"})
+
+    settle()
+    try:
+        page.wait_for_selector("input, textarea", timeout=15000)
+    except Exception:
+        pass
+    one_pass(files_only=True)        # many sites read the CV and then show (or pre-fill) the other fields
+    if used_files:
+        page.wait_for_timeout(3000)
+        settle(10000)
+    one_pass(files_only=False)
+    seen, uniq = set(), []
+    for x in left:
+        if x["field"] not in seen and not any(f["field"] == x["field"] for f in filled):
+            seen.add(x["field"])
+            uniq.append(x)
+    return {"ok": True, "filled": filled, "left_for_user": uniq[:25], "url": page.url, "title": page.title()}
+
+
 def _run(args: dict, timeout: float = 60) -> dict:
     cmd = [sys.executable, "-m", "agent.formfill", json.dumps(args)]
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
@@ -116,6 +245,11 @@ def inspect_form(url: str) -> dict:
 
 def fill_form(url: str, values: dict[str, str], cv_path: str | None, headless: bool, keep_open: bool) -> dict:
     return _run({"op": "fill", "url": url, "values": values, "cv_path": cv_path, "headless": headless, "keep_open": keep_open})
+
+
+def autofill_form(url: str, packet: dict, headless: bool, keep_open: bool) -> dict:
+    """Open the form, attach the CV (and letter), fill the fields it recognises from the packet. Never submits."""
+    return _run({"op": "autofill", "url": url, "packet": packet, "headless": headless, "keep_open": keep_open}, timeout=90)
 
 
 if __name__ == "__main__":
