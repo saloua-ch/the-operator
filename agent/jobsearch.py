@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import html as htmllib
 import re
+import time
 from urllib.parse import quote_plus, unquote, urlparse
 
 import httpx
@@ -36,13 +37,22 @@ def _clean(s) -> str:
     return re.sub(r"\s+", " ", htmllib.unescape(str(s or ""))).strip()
 
 
+RETRY_WAITS = (1.5, 4.0)   # LinkedIn answers 429 at random even to single requests: wait and ask again
+
+
 def _get(url: str, client: httpx.Client | None, timeout: float) -> httpx.Response:
-    try:
-        if client is not None:
-            return client.get(url, headers=HEADERS, timeout=timeout, follow_redirects=True)
-        return httpx.get(url, headers=HEADERS, timeout=timeout, follow_redirects=True)
-    except httpx.HTTPError as e:
-        raise SearchError(f"Could not reach LinkedIn ({type(e).__name__}). Check your internet connection.") from e
+    for wait in (*RETRY_WAITS, None):
+        try:
+            if client is not None:
+                r = client.get(url, headers=HEADERS, timeout=timeout, follow_redirects=True)
+            else:
+                r = httpx.get(url, headers=HEADERS, timeout=timeout, follow_redirects=True)
+        except httpx.HTTPError as e:
+            raise SearchError(f"Could not reach LinkedIn ({type(e).__name__}). Check your internet connection.") from e
+        if r.status_code != 429 or wait is None:
+            return r
+        time.sleep(wait)
+    return r
 
 
 # ------------------------------------------------------------------ ids and links

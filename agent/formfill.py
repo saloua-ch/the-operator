@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -118,7 +119,13 @@ AUTOFILL_JS = r"""
     if (!label && el.getAttribute('aria-labelledby')) {
       const l = document.getElementById(el.getAttribute('aria-labelledby').split(' ')[0]); if (l) label = l.innerText; }
     const r = el.getBoundingClientRect(), shown = r.width > 0 && r.height > 0;
+    // No label (common for upload zones): the first short text around the field, e.g. "Additional Attachments".
+    let near = '';
+    if (!label) { let a = el.parentElement;
+      for (let k = 0; a && k < 6; k++, a = a.parentElement) { const t = (a.innerText || '').trim(); if (t.length > 300) break; if (t.length > 2) near = t; } }
     out.push({i: String(i), tag: el.tagName.toLowerCase(), type, label: (label || '').trim().slice(0, 120),
+              near: near.replace(/\s+/g, ' ').slice(0, 300),
+              aria: (el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().slice(0, 80),
               hint: [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.name, el.id,
                      el.getAttribute('autocomplete'), el.getAttribute('accept')].filter(Boolean).join(' ').slice(0, 200),
               value: type === 'file' ? '' : (el.value || ''), shown});
@@ -149,7 +156,9 @@ def match_field(f: dict) -> str | None:
     if is_sensitive_field(text):
         return None
     if f["type"] == "file":
-        return "letter_pdf" if _re.search(r"cover|lettre|motivation|anschreiben", text) else "cv_pdf"
+        around = f"{text} {f.get('near', '')}".lower()
+        return ("letter_pdf" if _re.search(r"cover|lettre|motivation|anschreiben|additional|attachment|other doc|"
+                                           r"pi[èe]ces? jointes|autres? documents", around) else "cv_pdf")
     if f["tag"] == "select" or f["type"] in ("checkbox", "radio", "date", "number"):
         return None
     for what, rx in _RULES:
@@ -174,9 +183,11 @@ def _autofill(page, packet: dict) -> dict:
             pass
 
     def one_pass(files_only: bool):
-        for f in page.evaluate(AUTOFILL_JS):
+        fields = page.evaluate(AUTOFILL_JS)
+        has_country_code = any(re.search(r"country.?code|indicatif|dial", f"{f['label']} {f['hint']}", re.I) for f in fields)
+        for f in fields:
             what = match_field(f)
-            name = f["label"] or f["hint"].split("  ")[0][:60] or f["type"]
+            name = f["label"] or f.get("aria") or f.get("near", "")[:60] or f["hint"][:60] or f["type"]
             if f["type"] == "file":
                 if not files_only or what in used_files or not packet.get(what):
                     continue
@@ -198,9 +209,15 @@ def _autofill(page, packet: dict) -> dict:
             if f["value"].strip():
                 filled.append({"field": name, "value": f["value"], "note": "already filled by the site"})
                 continue
+            val = str(packet[what])
+            if what == "phone" and has_country_code:
+                # The form asks for the country code separately (a dropdown the user picks): digits only here.
+                val = re.sub(r"\D", "", re.sub(r"^\s*(\+|00)\d{1,3}[\s.-]+", "", val))
+            if what == "location" and re.search(r"city|ville|stadt", f"{f['label']} {f['hint']}", re.I):
+                val = val.split(",")[0].strip()                     # "Tunis, Tunisia" -> "Tunis" for a City field
             try:
-                page.locator(f'[data-op-i="{f["i"]}"]').fill(str(packet[what]))     # fill() never submits
-                filled.append({"field": name, "value": str(packet[what])[:80] + ("…" if len(str(packet[what])) > 80 else "")})
+                page.locator(f'[data-op-i="{f["i"]}"]').fill(val)     # fill() never submits
+                filled.append({"field": name, "value": val[:80] + ("…" if len(val) > 80 else "")})
             except Exception as e:
                 left.append({"field": name, "why": f"could not type here: {str(e)[:80]}"})
 
