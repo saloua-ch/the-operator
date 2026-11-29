@@ -166,6 +166,8 @@ textarea{min-height:90px;resize:vertical}
 .tab.minor.on{color:var(--ink);background:var(--bg2);box-shadow:none}
 .choices.two{grid-template-columns:repeat(auto-fit,minmax(220px,1fr));margin-top:0}
 .searchbar{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr) auto;gap:10px;margin-top:16px}
+.filters{grid-column:1/-1;display:flex;gap:16px;flex-wrap:wrap;color:var(--ink2)}
+.filters label{display:flex;align-items:center;gap:6px} .filters select{width:auto;padding:5px 8px;font-size:13px}
 .results{display:grid;gap:8px;margin-top:14px}
 .result{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:12px;align-items:center;text-align:left;border:1.5px solid var(--line);background:var(--panel);border-radius:13px;padding:12px 14px;color:var(--ink);transition:.15s;cursor:pointer}
 .result:hover{border-color:var(--brand)}
@@ -417,6 +419,10 @@ dialog h2{margin:0 0 6px;font-size:19px}
         <input id="search" placeholder="e.g. stage PFE intelligence artificielle" aria-label="What job are you looking for?" autocomplete="off">
         <input id="webLocation" placeholder="Where? e.g. Tunisia, Tunis, remote" aria-label="Location" autocomplete="off">
         <button class="btn primary" id="searchBtn" type="submit"><svg class="i"><use href="#i-search"/></svg>Search</button>
+        <div class="filters">
+          <label class="small">Posted <select id="posted"><option value="">any time</option><option value="day">past 24 hours</option><option value="week">past week</option><option value="month">past month</option></select></label>
+          <label class="small">Order <select id="sort"><option value="relevant">most relevant</option><option value="newest">newest first</option></select></label>
+        </div>
       </form>
       <div id="results" class="results"></div>
     </div>
@@ -822,30 +828,45 @@ $("#changeWho").onclick = e => { e.preventDefault(); show("profile"); };
 $("#toFind").onclick = async () => { if (DIRTY) await saveProfile(); if (!DIRTY) show("apply"); };
 
 // ---- search (plain code on the server: no AI, no cost)
-$("#searchForm").onsubmit = async e => {
-  e.preventDefault();
-  const q = $("#search").value.trim(); if (q.length < 2) return $("#search").focus();
-  const b = $("#searchBtn"); b.disabled = true; b.innerHTML = `<span class="spin"></span>Searching…`;
-  $("#results").innerHTML = ""; CHOSEN = null; updateApply();
+let LAST_SEARCH = null, NEXT_START = null, SEARCH_ID = 0;
+const searchParams = () => ({q: $("#search").value.trim(), loc: $("#webLocation").value.trim(), posted: $("#posted").value, sort: $("#sort").value});
+async function runSearch(more) {
+  const s = more ? LAST_SEARCH : searchParams();
+  if (!s || s.q.length < 2) return $("#search").focus();
+  const b = more ? $("#moreBtn") : $("#searchBtn"); b.disabled = true; b.innerHTML = `<span class="spin"></span>Searching…`;
+  if (!more) { $("#results").innerHTML = ""; CHOSEN = null; RESULTS = []; updateApply(); }
+  const id = ++SEARCH_ID;               // a newer search makes this one's answer obsolete
   try {
-    const r = await api(`/api/search?q=${encodeURIComponent(q)}&location=${encodeURIComponent($("#webLocation").value.trim())}&limit=15`);
-    RESULTS = r.results || []; store.set("search", {q, loc: $("#webLocation").value.trim()});
+    const start = more ? NEXT_START : 0;
+    const r = await api(`/api/search?q=${encodeURIComponent(s.q)}&location=${encodeURIComponent(s.loc)}&posted=${s.posted}&sort=${s.sort}&start=${start}&limit=15`);
+    if (id !== SEARCH_ID) return;
+    if (!more) RESULTS = [];
+    const have = new Set(RESULTS.map(j => j.linkedin_id));
+    const fresh = (r.results || []).filter(j => !have.has(j.linkedin_id));   // LinkedIn repeats a few jobs between pages
+    RESULTS = RESULTS.concat(fresh); NEXT_START = r.next_start; LAST_SEARCH = s; store.set("search", s);
+    if (more && !fresh.length) NEXT_START = null;
     renderResults();
-  } catch (err) { $("#results").innerHTML = `<div class="alert bad">${icon("alert")}<div class="alert-body"><b>The search did not work</b>${esc(err.message)}</div></div>`; }
-  finally { b.disabled = false; b.innerHTML = icon("search") + "Search"; }
-};
+  } catch (err) { if (id === SEARCH_ID) $("#results").innerHTML = `<div class="alert bad">${icon("alert")}<div class="alert-body"><b>The search did not work</b>${esc(err.message)}</div></div>`; }
+  finally { if (id === SEARCH_ID) { $("#searchBtn").disabled = false; $("#searchBtn").innerHTML = icon("search") + "Search"; } }
+}
+$("#searchForm").onsubmit = e => { e.preventDefault(); runSearch(false); };
+["#posted", "#sort"].forEach(sel => $(sel).addEventListener("change", () => { if (LAST_SEARCH) runSearch(false); }));
 function renderResults() {
-  if (!RESULTS.length) { $("#results").innerHTML = `<div class="empty">${icon("search")}<div>No jobs found. Try fewer or broader words, or another place.</div></div>`; return; }
-  $("#results").innerHTML = `<div class="small muted">${RESULTS.length} jobs found. Pick one:</div>` + RESULTS.map((j, i) => `
+  const s = LAST_SEARCH || {}, when = {day: "past 24 hours", week: "past week", month: "past month"}[s.posted];
+  const head = `<div class="small muted">${RESULTS.length} job${RESULTS.length === 1 ? "" : "s"} for “${esc(s.q)}”${s.loc ? " in " + esc(s.loc) : ""}${when ? ", " + when : ""}${s.sort === "newest" ? ", newest first" : ""}. Pick one:</div>`;
+  if (!RESULTS.length) { $("#results").innerHTML = `<div class="empty">${icon("search")}<div>No jobs found for “${esc(s.q)}”. Try fewer or broader words, another place, or “any time”.</div></div>`; return; }
+  $("#results").innerHTML = head + RESULTS.map((j, i) => `
     <div class="result ${CHOSEN === i ? "on" : ""}" data-i="${i}" role="radio" aria-checked="${CHOSEN === i}" tabindex="0">
       <span class="radio"></span>
       <div><div class="t">${esc(j.title || "Untitled job")}</div><div class="c">${esc([j.company, j.location].filter(Boolean).join(" · "))}${j.posted ? ` · ${esc(j.posted)}` : ""}</div></div>
-      <a href="${esc(j.url)}" target="_blank" rel="noopener" title="Open the posting on LinkedIn">View ${icon("external")}</a></div>`).join("");
+      <a href="${esc(j.url)}" target="_blank" rel="noopener" title="Open the posting on LinkedIn">View ${icon("external")}</a></div>`).join("")
+    + (NEXT_START !== null && NEXT_START !== undefined ? `<div class="actions" style="justify-content:center"><button class="btn" id="moreBtn" type="button">${icon("plus")}More results</button></div>` : "");
   $$("#results .result").forEach(el => {
     const pick = () => { CHOSEN = +el.dataset.i; renderResults(); updateApply(); };
     el.onclick = e => { if (!e.target.closest("a")) pick(); };
     el.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } };
   });
+  const more = $("#moreBtn"); if (more) more.onclick = () => runSearch(true);
 }
 
 // ---- practice board (test mode only)
@@ -926,7 +947,8 @@ $("#startBtn").onclick = async () => {
   catch (e) { toast(e.message, "bad"); }
   finally { b.innerHTML = icon("sparkle") + "Write my CV &amp; letter"; updateApply(); }
 };
-(() => { const last = store.get("search", null); if (last) { $("#search").value = last.q || ""; $("#webLocation").value = last.loc || ""; } })();
+(() => { const last = store.get("search", null); if (last) { $("#search").value = last.q || ""; $("#webLocation").value = last.loc || "";
+  $("#posted").value = last.posted || ""; $("#sort").value = last.sort || "relevant"; } })();
 
 /* =================================================================== step 3: apply (runs) */
 async function loadRuns(alsoRun) {

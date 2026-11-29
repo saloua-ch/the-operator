@@ -1,4 +1,5 @@
 """Job search and job reading in plain code (LinkedIn guest pages). No network: pages are served by a mock."""
+import re
 import threading
 
 import httpx
@@ -50,7 +51,7 @@ class MockLinkedIn:
             return httpx.Response(self.status, text="")
         if "jobPosting/" in url:
             return httpx.Response(200, text=POSTING) if url.endswith("4100000003") else httpx.Response(404, text="")
-        start = int(url.rsplit("start=", 1)[1])
+        start = int(re.search(r"start=(\d+)", url).group(1))
         return httpx.Response(200, text={0: PAGE1, 10: PAGE2}.get(start, ""))
 
 
@@ -221,3 +222,19 @@ def test_normal_ai_job_wording_is_not_flagged(text):
 def test_text_addressing_the_ai_is_still_flagged(text):
     from agent.guards import detect_injection
     assert detect_injection(text)
+
+
+def test_search_more_results_and_date_filter(li):
+    search_linkedin("pfe", "Tunisia", limit=5, start=10, posted="week")
+    assert "start=10" in li.calls[0] and "f_TPR=r604800" in li.calls[0]
+
+
+def test_search_endpoint_more_and_newest(li):
+    import app.server as srv
+    c = TestClient(srv.app)
+    r = c.get("/api/search", params={"q": "pfe", "limit": 5}).json()
+    assert r["next_start"] == 5
+    r = c.get("/api/search", params={"q": "pfe", "limit": 5, "sort": "newest", "posted": "month"}).json()
+    dates = [j["posted"] for j in r["results"]]
+    assert dates == sorted(dates, reverse=True)
+    assert c.get("/api/search", params={"q": "pfe", "posted": "year"}).status_code == 422

@@ -94,22 +94,29 @@ def parse_search_cards(html: str) -> list[dict]:
     return out
 
 
+POSTED = {"day": "r86400", "week": "r604800", "month": "r2592000"}   # LinkedIn's "Date posted" filter
+
+
 def search_linkedin(query: str, location: str = "", limit: int = 10, client: httpx.Client | None = None,
-                    timeout: float = 15) -> list[dict]:
-    """Search LinkedIn's public job list. Returns at most `limit` distinct jobs, newest pages first."""
+                    timeout: float = 15, start: int = 0, posted: str = "") -> list[dict]:
+    """Search LinkedIn's public job list (LinkedIn's own order: most relevant first). `start` skips that many
+    results (for "More results"), `posted` = day | week | month keeps only recent offers."""
     query, location = query.strip(), location.strip()
     if len(query) < 2:
         raise SearchError("Type at least two letters to search.")
     limit = max(1, min(limit, 30))
+    start = max(0, min(int(start), 975))
+    extra = f"&f_TPR={POSTED[posted]}" if posted in POSTED else ""
     seen: set[str] = set()
     jobs: list[dict] = []
-    for start in range(0, limit + PAGE_SIZE, PAGE_SIZE):
-        r = _get(LI_SEARCH.format(q=quote_plus(query), loc=quote_plus(location), start=start), client, timeout)
+    first = start
+    for start in range(first, first + limit + PAGE_SIZE, PAGE_SIZE):
+        r = _get(LI_SEARCH.format(q=quote_plus(query), loc=quote_plus(location), start=start) + extra, client, timeout)
         if r.status_code == 429:
             if jobs:
                 break
             raise SearchError("LinkedIn is limiting requests right now (too many searches). Wait a minute and try again.")
-        if r.status_code in (400, 404) and start:
+        if r.status_code in (400, 404) and (start > first or first > 0):
             break                                   # no more pages
         if r.status_code >= 400:
             raise SearchError(f"LinkedIn answered with error {r.status_code}. Try again later, or paste a job link instead.")

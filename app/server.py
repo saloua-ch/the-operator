@@ -654,14 +654,21 @@ def _shutdown():
 
 # ------------------------------------------------------------------ real job search (plain code, no model)
 @app.get("/api/search")
-def search_real_jobs(q: str, location: str = "", limit: int = 15):
+def search_real_jobs(q: str, location: str = "", limit: int = 15, start: int = 0,
+                     posted: Literal["", "day", "week", "month"] = "", sort: Literal["relevant", "newest"] = "relevant"):
     """LinkedIn's public job list, read in code: no model, no browser, no tokens. The user picks a job from
-    these results and the run then works on that one link. Titles are third-party text: the page escapes them."""
+    these results and the run then works on that one link. Titles are third-party text: the page escapes them.
+    `start` = how many results the page already shows ("More results"). LinkedIn ignores its own "newest first"
+    for this list, so `sort=newest` sorts what came back by the posting date."""
+    limit = max(1, min(limit, 25))
     try:
-        jobs = search_linkedin(q, location, max(1, min(limit, 25)))
+        jobs = search_linkedin(q, location, limit, start=max(0, start), posted=posted)
     except SearchError as e:
         raise HTTPException(502, str(e))
-    return {"results": [{**j, "url": canonical_job_url(j["url"])} for j in jobs]}
+    if sort == "newest":
+        jobs = sorted(jobs, key=lambda j: j.get("posted") or "", reverse=True)
+    return {"results": [{**j, "url": canonical_job_url(j["url"])} for j in jobs],
+            "next_start": max(0, start) + limit if len(jobs) >= limit else None}
 
 
 # ------------------------------------------------------------------ job picker (sandbox board)
