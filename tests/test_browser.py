@@ -253,7 +253,7 @@ def test_browser_usage_counts_against_the_budget(bsettings, profile):
 
 def test_web_search_results_are_untrusted(bsettings, profile):
     fake = FakeBrowser()
-    run = brun([[("web_search_jobs", {"query": "data working student", "location": "Berlin"})],
+    run = brun([[("web_search_jobs", {"query": "data working student", "location": "Berlin", "sites": ["indeed"]})],
                 [("read_job_url", {"url": "https://jobs.acme.example/123"})],
                 [("finish", {"status": "no_suitable_job", "summary": "just looking"})]], bsettings, profile, fake)
     run.run_until_pause()

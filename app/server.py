@@ -22,7 +22,8 @@ from agent.loop import AgentRun
 from agent.profile import Profile, build_profile_with_llm, extract_text, fetch_url_text
 from agent.render import photo_path
 from agent.runner import build_goal, build_run, load_runs, save_run
-from agent.tools import text_job_id, url_job_id
+from agent.jobsearch import SearchError, search_linkedin
+from agent.tools import canonical_job_url, text_job_id, url_job_id
 
 S = get_settings()
 PROFILE_DIR = ROOT / "data" / "profiles"
@@ -403,7 +404,7 @@ class RunIn(BaseModel):
     channel: str = Field("auto", pattern="^(auto|api|email|form|browser)$")
     web_search: bool = False                       # search real job sites with browser-use
     location: str = Field("", max_length=80)
-    sites: list[str] = Field(default_factory=lambda: ["linkedin", "indeed"], max_length=4)
+    sites: list[str] = Field(default_factory=lambda: ["linkedin"], max_length=4)
     notes: str = Field("", max_length=1000)
     contact_email: str = ""
     max_submissions: int = Field(1, ge=1, le=5)
@@ -433,7 +434,10 @@ def start_run(r: RunIn):
         raise HTTPException(400, "Give job ids, a job link, a pasted posting, or a search")
     if r.job_text.strip() and len(r.job_text.strip()) < 100:
         raise HTTPException(400, "The pasted posting is too short: paste the whole job description.")
-    if (r.channel == "browser" or r.web_search) and not S.browser_use:
+    if r.web_search and not S.browser_use and any(x != "linkedin" for x in r.sites):
+        raise HTTPException(400, "Only LinkedIn can be searched while the browser tools are off. "
+                                 "Choose LinkedIn, or set BROWSER_USE=on in .env and restart.")
+    if r.channel == "browser" and not S.browser_use:
         raise HTTPException(400, "The browser tools are off. Set BROWSER_USE=on in .env and restart (see README).")
     if any(x not in ("linkedin", "indeed", "stepstone", "web") for x in r.sites):
         raise HTTPException(400, "sites: linkedin, indeed, stepstone or web")
@@ -548,6 +552,18 @@ def _shutdown():
         from agent.browser_agent import _BACKEND
         if _BACKEND is not None:
             _BACKEND.shutdown()
+
+
+# ------------------------------------------------------------------ real job search (plain code, no model)
+@app.get("/api/search")
+def search_real_jobs(q: str, location: str = "", limit: int = 15):
+    """LinkedIn's public job list, read in code: no model, no browser, no tokens. The user picks a job from
+    these results and the run then works on that one link. Titles are third-party text: the page escapes them."""
+    try:
+        jobs = search_linkedin(q, location, max(1, min(limit, 25)))
+    except SearchError as e:
+        raise HTTPException(502, str(e))
+    return {"results": [{**j, "url": canonical_job_url(j["url"])} for j in jobs]}
 
 
 # ------------------------------------------------------------------ job picker (sandbox board)

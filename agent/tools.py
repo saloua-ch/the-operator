@@ -24,6 +24,7 @@ from . import formfill
 from .config import Settings
 from .grounding import check_documents
 from .guards import EMAIL_RX, detect_injection, is_sensitive_field, leaks_private, wrap_untrusted
+from .jobsearch import SearchError, linkedin_job_id, read_linkedin_job, search_linkedin
 from .profile import Profile, fetch_job_page
 from .render import render_cv, render_letter
 
@@ -231,8 +232,9 @@ class WebSearchIn(Strict):
     query: str = Field(min_length=2, max_length=120, description="Keywords, e.g. 'werkstudent python data'")
     location: str = Field("", max_length=60)
     sites: list[Literal["linkedin", "indeed", "stepstone", "web"]] = Field(
-        default_factory=lambda: ["linkedin", "indeed"], min_length=1, max_length=4,
-        description="Where to search. 'web' = a general web search for career pages")
+        default_factory=lambda: ["linkedin"], min_length=1, max_length=4,
+        description="Where to search. LinkedIn is read directly and fast; the others need the browser tools. "
+                    "'web' = a general web search for career pages")
     limit: int = Field(6, ge=1, le=10)
 
 
@@ -314,7 +316,12 @@ def t_read_job_url(ctx: RunContext, a: UrlIn) -> dict:
     jid = url_job_id(a.url)
     url = canonical_job_url(a.url)
     page, why = None, ""
-    if not (ctx.settings.browser_use and BROWSER_FIRST_RX.search(url)):
+    if linkedin_job_id(url):                                # LinkedIn's public job page: plain code, no browser
+        try:
+            page = read_linkedin_job(url)
+        except SearchError as e:
+            why = str(e)
+    if page is None and not (ctx.settings.browser_use and BROWSER_FIRST_RX.search(url)):
         try:
             page = fetch_job_page(url)
             if len(page["text"]) < 200:
@@ -559,10 +566,26 @@ def _read_with_browser(ctx: RunContext, url: str, jid: str) -> dict:
 
 
 def t_web_search_jobs(ctx: RunContext, a: WebSearchIn) -> dict:
-    b = ctx.get_browser()
-    jobs, usage = _browser_call(ctx, "search for jobs", b.search, ctx.browser_key("search"), a.query, a.location,
-                                list(a.sites), a.limit, ctx.browser_timeout())
-    ctx.add_browser_usage(usage)
+    """LinkedIn is searched in plain code (no model, no browser, no tokens). Other sites need the browser tools."""
+    jobs: list[dict] = []
+    notes: list[str] = []
+    if "linkedin" in a.sites:
+        try:
+            jobs += search_linkedin(a.query, a.location, a.limit)
+        except SearchError as e:
+            notes.append(f"LinkedIn: {e}")
+    others = [s for s in a.sites if s != "linkedin"]
+    if others and ctx.settings.browser_use and len(jobs) < a.limit:
+        b = ctx.get_browser()
+        more, usage = _browser_call(ctx, "search for jobs", b.search, ctx.browser_key("search"), a.query, a.location,
+                                    others, a.limit - len(jobs), ctx.browser_timeout())
+        ctx.add_browser_usage(usage)
+        jobs += more
+    elif others and not ctx.settings.browser_use:
+        notes.append(f"Skipped {', '.join(others)}: only LinkedIn can be searched while the browser tools are off.")
+    if not jobs and any(n.startswith("LinkedIn:") for n in notes) and not others:
+        raise ToolError(notes[0], "Finish with status 'blocked' and tell the user to try again later or paste a job link.",
+                        retryable=True)
     out = []
     for j in jobs:
         j["url"] = canonical_job_url(j["url"])
@@ -570,9 +593,16 @@ def t_web_search_jobs(ctx: RunContext, a: WebSearchIn) -> dict:
         ctx.found_jobs[jid] = j
         out.append({"job_id": jid, **{k: j[k] for k in ("title", "company", "location", "url")}})
     if not out:
-        return {"results": [], "note": "No jobs found. Try one broader query, or finish with status 'no_suitable_job'."}
-    return {"results": out, "next": "Read a promising one with read_job_url(url) before deciding.",
-            "listings": wrap_untrusted("job search results", [j.get("snippet", "") for j in jobs])}
+        return {"results": [], "notes": notes,
+                "note": "No jobs found. Try one broader query, or finish with status 'no_suitable_job'."}
+    res = {"results": out, "next": "Read a promising one with read_job_url(url) before deciding.",
+           # Titles and snippets are written by whoever posted the job: checked and labelled like any page text.
+           "listings": wrap_untrusted("job search results",
+                                      [" | ".join(x for x in (j.get("title"), j.get("company"), j.get("snippet")) if x)
+                                       for j in jobs])}
+    if notes:
+        res["notes"] = notes
+    return res
 
 
 def _packet(ctx: RunContext, job_id: str, answers: dict[str, str]) -> dict:
@@ -726,8 +756,9 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("fill_application_form", "Fill the application form fields. It NEVER submits: the user clicks Submit. "
                                   "Sensitive fields (ID, passport, bank) are always left empty. Needs user approval.",
          FillFormIn, t_fill_application_form, "write", gated=True, precheck=pre_fill),
-    Tool("web_search_jobs", "Search REAL job sites (LinkedIn, Indeed, StepStone, the web) with a browser. Returns job ids and "
-                            "links; read one with read_job_url before applying. Slow: one search per run is usually enough.",
+    Tool("web_search_jobs", "Search REAL job sites for open postings. LinkedIn is read directly (fast, free); Indeed, StepStone "
+                            "and 'web' need the browser tools. Returns job ids and links; read one with read_job_url before "
+                            "applying. One search per run is usually enough.",
          WebSearchIn, t_web_search_jobs),
     Tool("browser_fill_application", "Open the job's real application page in a browser and fill it with the saved CV, letter "
                                      "and profile data. Stops before the final submit button. Returns what is really in the form.",

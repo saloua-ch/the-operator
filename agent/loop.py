@@ -22,7 +22,8 @@ from .config import Settings
 from .grounding import check_documents
 from .tools import TOOLS, RunContext, ToolError, validate_args
 
-BROWSER_TOOLS = {"web_search_jobs", "browser_fill_application", "browser_submit_application"}
+# web_search_jobs is always available: LinkedIn is searched in plain code; other sites need the browser.
+BROWSER_TOOLS = {"browser_fill_application", "browser_submit_application"}
 
 SYSTEM_PROMPT = """You are The Operator, a job-application agent working for ONE user.
 Goal: for the job(s) the user asks about, write a CV and cover letter tailored to the posting, using ONLY the user's
