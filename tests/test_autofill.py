@@ -75,7 +75,7 @@ def test_fills_a_javascript_form_after_the_cv_upload_and_never_submits(form_url,
     res = formfill.autofill_form(form_url, packet(tmp_path), headless=True, keep_open=False)
     assert res["ok"], res
     got = {f["field"]: f["value"] for f in res["filled"]}
-    assert got["Upload your resume"] == "CV.pdf"
+    assert got["CV (upload)"] == "CV.pdf"
     assert got["First name"] == "Lina" and got["Last name"] == "Haddad" and got["Phone number"] == "+216 20 000 000"
     assert got["City"] == "Tunis" and got["LinkedIn profile"].startswith("https://linkedin.com")
     assert got["Cover letter"].startswith("Madame")

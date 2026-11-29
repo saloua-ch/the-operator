@@ -194,7 +194,8 @@ def _autofill(page, packet: dict) -> dict:
                 try:
                     page.locator(f'[data-op-i="{f["i"]}"]').set_input_files(packet[what])
                     used_files.add(what)
-                    filled.append({"field": name, "value": Path(packet[what]).name})
+                    filled.append({"field": "CV (upload)" if what == "cv_pdf" else "Cover letter (upload)",
+                                   "value": Path(packet[what]).name})
                 except Exception as e:
                     left.append({"field": name, "why": f"upload failed: {str(e)[:80]}"})
                 continue
@@ -231,6 +232,11 @@ def _autofill(page, packet: dict) -> dict:
         page.wait_for_timeout(3000)
         settle(10000)
     one_pass(files_only=False)
+    try:                              # put the filled window in front of the user's browser, at the top of the form
+        page.bring_to_front()
+        page.evaluate("() => window.scrollTo(0, 0)")
+    except Exception:
+        pass
     seen, uniq = set(), []
     for x in left:
         if x["field"] not in seen and not any(f["field"] == x["field"] for f in filled):

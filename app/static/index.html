@@ -1088,7 +1088,8 @@ function renderRun(r) {
       ? `<div class="alert info">${icon("form")}<div class="alert-body"><b>The form is filled in a browser window. Check it and click Submit yourself.</b>
           ${(fo.fields || []).length ? `Filled ${fo.fields.length} field${fo.fields.length > 1 ? "s" : ""}: ${esc(fo.fields.map(f => f.field).join(", "))}.` : ""}
           ${(fo.left_for_user || []).length ? `<div style="margin-top:6px">Left for you:</div><ul>${fo.left_for_user.map(x => `<li>${esc(x.field)} <span class="muted">(${esc(x.why)})</span></li>`).join("")}</ul>` : ""}
-          ${fo.form_url ? `<div class="small" style="margin-top:6px">Closed the window? <a href="${esc(fo.form_url)}" target="_blank" rel="noopener">Open the form again</a> and upload the PDFs below.</div>` : ""}</div></div>`
+          <div class="small" style="margin-top:8px">The filled form is in a <strong>separate Chrome window</strong> opened by The Operator (look in the taskbar if it is behind this one). A normal link would open an <strong>empty</strong> form.</div>
+          ${fo.form_url ? `<div class="actions" style="margin-top:8px"><button class="btn sm" id="rRefill" data-url="${esc(fo.form_url)}">${icon("refresh")}Closed it? Open and fill it again</button></div>` : ""}</div></div>`
     : sent && !["running", "awaiting_approval"].includes(r.status)
       ? `<div class="alert ok">${icon("check")}<div class="alert-body"><b>Application sent</b>${sentTo ? "By email to " + esc(sentTo) + "." : esc(f?.summary || "")}</div></div>`
     : ready ? ""
@@ -1101,6 +1102,13 @@ function renderRun(r) {
     `<div class="meter"><div class="k">Time</div><div class="v">${Math.round(r.seconds)}s</div></div><div class="meter"><div class="k">Tokens</div><div class="v">${tokens.toLocaleString()}</div>${r.tokens_cache_read ? `<div class="small muted">${r.tokens_cache_read.toLocaleString()} from cache</div>` : ""}${r.browser_tokens ? `<div class="small muted">+ ${r.browser_tokens.toLocaleString()} by the browser</div>` : ""}</div>`;
   $("#rDocs").innerHTML = ready ? "" : Object.entries(r.documents || {}).map(([j, d]) =>
     `<a class="btn sm" target="_blank" href="/api/file?path=${encodeURIComponent(d.cv_pdf)}">${icon("file")}Your CV (PDF)</a><a class="btn sm" target="_blank" href="/api/file?path=${encodeURIComponent(d.letter_pdf)}">${icon("file")}Cover letter (PDF)</a>`).join("");
+  const refill = $("#rRefill");
+  if (refill) refill.onclick = async () => {
+    refill.disabled = true; refill.innerHTML = `<span class="spin"></span>Opening and filling… up to a minute`;
+    try { const res = await api(`/api/runs/${CUR_RUN}/fill`, json("POST", {job_id: sent.input.job_id, form_url: sent.input.form_url || refill.dataset.url}));
+      toast(`Filled ${res.fields.length} fields in a new Chrome window. Check it and click Submit yourself.`, "ok"); pollRun(); }
+    catch (e) { toast(e.message, "bad"); refill.disabled = false; refill.innerHTML = icon("refresh") + "Closed it? Open and fill it again"; }
+  };
   renderReady(r); renderGate(r); renderFeed(r);
 }
 function renderFeed(r) {
