@@ -35,6 +35,37 @@ RUNS_DIR = ROOT / "data" / "runs"
 TRACKER_FILE = ROOT / "data" / "applications.json"
 
 app = FastAPI(title="The Operator")
+
+# ------------------------------------------------------------------ hosting (Render): a password in front of everything
+# Locally nothing changes. On a server (OPERATOR_HOSTED=1) every page and API call needs APP_PASSWORD, so strangers
+# cannot read profiles or spend the API key; without a password set, the hosted app refuses to serve anything.
+HOSTED = os.environ.get("OPERATOR_HOSTED", "").strip().lower() in ("1", "true", "yes", "on")
+APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
+
+
+@app.middleware("http")
+async def password_gate(request, call_next):
+    if request.url.path == "/healthz" or not (HOSTED or APP_PASSWORD):
+        return await call_next(request)
+    if not APP_PASSWORD:
+        return Response("Set APP_PASSWORD in the server's environment to use The Operator.", status_code=503)
+    import base64
+    import secrets
+    auth = request.headers.get("authorization", "")
+    try:
+        given = base64.b64decode(auth.split(" ", 1)[1]).decode().split(":", 1)[1] if auth.lower().startswith("basic ") else ""
+    except Exception:
+        given = ""
+    if not secrets.compare_digest(given.encode(), APP_PASSWORD.encode()):
+        return Response("Password required.", status_code=401, headers={"WWW-Authenticate": 'Basic realm="The Operator"'})
+    return await call_next(request)
+
+
+@app.get("/healthz")
+def healthz():
+    return {"ok": True}
+
+
 # Runs are saved to data/runs/ after every step, so a restart does not lose a run waiting for approval.
 RUNS: dict[str, AgentRun] = load_runs(RUNS_DIR)
 LOCKS: dict[str, threading.Lock] = {k: threading.Lock() for k in RUNS}
@@ -54,7 +85,7 @@ def index():
 @app.get("/api/config")
 def config():
     return {"mode": S.mode, "model": S.model, "provider": S.provider, "model_problem": S.model_problem(), "sandbox_url": S.sandbox_url,
-            "browser_use": S.browser_use, "langsmith": tracing.enabled(),
+            "browser_use": S.browser_use, "langsmith": tracing.enabled(), "hosted": HOSTED,
             "langsmith_project": os.environ.get("LANGSMITH_PROJECT", "") if tracing.enabled() else "",
             "limits": {"max_steps": S.max_steps, "max_cost_usd": S.max_cost_usd, "max_submissions": S.max_submissions}}
 
@@ -592,6 +623,10 @@ def fill_ready_application(run_id: str, m: FillFormRequest):
     """The user gives the link to the application form and asks us to fill it. Code, not the model, matches the
     form's fields to the profile; the CV and letter are attached. The browser window stays open and the USER
     clicks Submit: nothing here can submit. Sensitive fields (ID, passport, ...) are left empty."""
+    if HOSTED:
+        raise HTTPException(400, "Filling a form opens a browser window on the computer running The Operator, so it only "
+                                 "works when you run the app on your own computer (python run.py). Here, open the job "
+                                 "and upload the two PDFs, or send them by email.")
     run = RUNS.get(run_id)
     if not run:
         raise HTTPException(404, "unknown run")

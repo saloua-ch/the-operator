@@ -47,6 +47,17 @@ Confirmed submissions are added to the tracker automatically; form fills that st
 
 CLI alternative: `python -m agent.runner --profile sandbox/profiles/lina.json --job J-1001 --channel api`
 
+## Deploy on Render
+
+The repo contains a `Dockerfile`, `start.sh` (runs the web app and the test job board) and `render.yaml`.
+
+1. On [render.com](https://render.com): **New + → Blueprint**, pick this GitHub repository.
+2. Fill in the two secrets it asks for: `APP_PASSWORD` (the password your browser will ask for) and `OPENAI_API_KEY` (your Gemini key). The model settings are already in `render.yaml`.
+3. Wait for the build, then open the `…onrender.com` address and log in with any user name and your password.
+
+Online, every page needs the password (the app refuses to start without one), job search, CV and letter writing and email (test inbox in sandbox mode) work, and **"Fill the form for me" is only available locally**, because it opens a browser window on the computer running the app.
+On the free plan the service sleeps after 15 minutes without visits and loses saved profiles and runs when it restarts; add a Render disk mounted at `/app/data` (paid plan) to keep them.
+
 ## Real job sites (browser-use)
 
 With `BROWSER_USE=on`, the Apply page gets **Find jobs for me → Search real job sites** and the channel **Apply on the website**.

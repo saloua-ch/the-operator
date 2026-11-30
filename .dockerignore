@@ -1,0 +1,12 @@
+# Never copy secrets or local data into the image
+.env
+.git
+data/
+sandbox/data/
+outputs/
+logs/
+__pycache__/
+**/__pycache__/
+.pytest_cache/
+eval/results/*/logs/
+*.patch
