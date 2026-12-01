@@ -7,7 +7,7 @@ Give it your CV, LinkedIn export, website or old cover letters. It builds a revi
 
 Try The Operator directly in your browser — no installation required.
 
-[![Launch The Operator](https://img.shields.io/badge/Launch-The_Operator-2563EB?style=for-the-badge&logo=googlechrome&logoColor=white)]([YOUR_DEPLOYED_URL](https://the-operator-hhna.onrender.com/))
+[![Launch The Operator](https://img.shields.io/badge/Launch-The_Operator-2563EB?style=for-the-badge&logo=googlechrome&logoColor=white)](https://the-operator-hhna.onrender.com/)
 
 | Channel | What the write does | Who presses the final button |
 |---|---|---|
