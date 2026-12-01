@@ -3,6 +3,11 @@
 CS496 AI Engineering · Project 3 · MedTech, Fall 2026
 
 Give it your CV, LinkedIn export, website or old cover letters. It builds a reviewed profile of **true facts**, tailors a CV and cover letter to a job posting, and applies in one of three ways, always after you approve:
+## 🚀 Live Demo
+
+Try The Operator directly in your browser — no installation required.
+
+[![Launch The Operator](https://img.shields.io/badge/Launch-The_Operator-2563EB?style=for-the-badge&logo=googlechrome&logoColor=white)]([YOUR_DEPLOYED_URL](https://the-operator-hhna.onrender.com/))
 
 | Channel | What the write does | Who presses the final button |
 |---|---|---|
